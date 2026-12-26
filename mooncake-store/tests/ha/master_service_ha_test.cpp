@@ -2760,6 +2760,79 @@ TEST_F(MasterServiceHATest, RemountMakesRestoredMemoryReplicaReady) {
     EXPECT_EQ(ProjectedAllocatedMem(service) - metric_before, 3072);
 }
 
+TEST_F(MasterServiceHATest,
+       RemountKeepsPendingRemovedReplicaMemoryReservedUntilFinalize) {
+    const std::string cluster_id = "remount_pending_removed_replica_cluster";
+    auto service_config = MasterServiceConfig::builder()
+                              .set_default_kv_lease_ttl(50)
+                              .set_enable_ha(true)
+                              .set_enable_oplog(true)
+                              .set_cluster_id(cluster_id)
+                              .set_oplog_batch_max_entries(1)
+                              .build();
+    MasterService service(service_config);
+    auto* writer = InstallGatedWriter(
+        service, std::make_shared<BlockingBatchHaKvBackend>());
+    ASSERT_NE(writer, nullptr);
+    ASSERT_TRUE(writer->PauseCallbacksAfter(0));
+
+    // A promoted primary restores k1 onto an orphaned segment that is not
+    // mounted yet.
+    const std::string endpoint = "pending_removed_replica_segment";
+    auto object = MakeStandbyObject("pending_removed_key", endpoint);
+    object.metadata.replicas.front()
+        .get_memory_descriptor()
+        .buffer_descriptor.buffer_address_ = kDefaultSegmentBase;
+    ASSERT_TRUE(service
+                    .RestoreFromStandbySnapshot(
+                        {object}, 7, {MakeStandbyMemorySegment(endpoint)})
+                    .has_value());
+
+    // The primary loses etcd before k1's REMOVE can become durable: the
+    // replica is REMOVED in memory, but its finalizer has not run.
+    ASSERT_TRUE(service
+                    .Remove("pending_removed_key", kDefaultTenant,
+                            /*force=*/true)
+                    .has_value());
+    EXPECT_EQ(1u, ReplicaCountForTesting(service, kDefaultTenant,
+                                         "pending_removed_key"));
+    auto hidden = service.GetReplicaList("pending_removed_key", kDefaultTenant);
+    ASSERT_FALSE(hidden.has_value());
+    EXPECT_EQ(ErrorCode::OBJECT_NOT_FOUND, hidden.error());
+
+    // The segment owner remounts and writes k2 while the REMOVE is pending.
+    // The REMOVED replica still owns the memory at the durable OpLog address,
+    // so the rebuilt allocator must keep it reserved.
+    ASSERT_TRUE(service.ReMountSegment({MakeSegment(endpoint)}, generate_uuid())
+                    .has_value());
+    EXPECT_EQ(SegmentAllocatedSizeForTesting(service, endpoint), 1024);
+    PutObjectOnSegment(service, generate_uuid(), "pending_removed_new_key",
+                       endpoint);
+    auto new_replicas = ReplicaDescriptorsForTesting(service, kDefaultTenant,
+                                                     "pending_removed_new_key");
+    ASSERT_EQ(new_replicas.size(), 1);
+    EXPECT_NE(new_replicas.front()
+                  .get_memory_descriptor()
+                  .buffer_descriptor.buffer_address_,
+              kDefaultSegmentBase);
+    EXPECT_EQ(SegmentAllocatedSizeForTesting(service, endpoint), 2048);
+
+    // Once the REMOVE is durable the region is released for reuse.
+    ASSERT_TRUE(writer->RunCallbacksThrough(2));
+    EXPECT_EQ(SegmentAllocatedSizeForTesting(service, endpoint), 1024);
+    EXPECT_FALSE(service.GetReplicaList("pending_removed_key", kDefaultTenant)
+                     .has_value());
+    PutObjectOnSegment(service, generate_uuid(), "pending_removed_reused_key",
+                       endpoint);
+    auto reused = ReplicaDescriptorsForTesting(service, kDefaultTenant,
+                                               "pending_removed_reused_key");
+    ASSERT_EQ(reused.size(), 1);
+    EXPECT_EQ(reused.front()
+                  .get_memory_descriptor()
+                  .buffer_descriptor.buffer_address_,
+              kDefaultSegmentBase);
+}
+
 TEST_F(MasterServiceHATest, RemountMatchesSharedEndpointRangesByAddress) {
     MasterService service(
         MasterServiceConfig::builder().set_enable_ha(false).build());

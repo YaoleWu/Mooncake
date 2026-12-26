@@ -166,6 +166,17 @@ bool IsDeadAllocatorReplica(const Replica& replica) {
     return replica.is_memory_replica() && replica.has_invalid_mem_handle();
 }
 
+// Memory replicas that still own their bytes on the segment: live replicas and
+// REMOVED replicas whose REMOVE record has not become durable yet (their memory
+// is only freed by the durable callback). A remount rebuilds the segment's
+// allocator from these descriptors; leaving a pending REMOVED replica out would
+// hand its address to the next Put while the durable OpLog still maps the
+// original key to it.
+bool IsRemountReservedMemoryReplica(const Replica& replica) {
+    return replica.is_memory_replica() &&
+           replica.status() != ReplicaStatus::FAILED;
+}
+
 // Microseconds of the system clock since `since`.
 int64_t MicrosSince(std::chrono::system_clock::time_point since) {
     return std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1551,7 +1562,7 @@ MasterService::PrepareRemountPlans(const std::vector<Segment>& segments,
                 for (const Replica& candidate :
                      guard->metadata().GetAllReplicas()) {
                     if (candidate.id() == restored.replica_id &&
-                        candidate.is_live_memory_replica()) {
+                        IsRemountReservedMemoryReplica(candidate)) {
                         replica = &candidate;
                         break;
                     }
@@ -1640,13 +1651,20 @@ tl::expected<bool, ErrorCode> MasterService::CommitRemountPlans(
             Replica* replica =
                 accessor.Get().GetFirstReplica([&](const Replica& candidate) {
                     return candidate.id() == entry.replica_id &&
-                           candidate.is_live_memory_replica();
+                           IsRemountReservedMemoryReplica(candidate);
                 });
             if (replica == nullptr) {
                 plan.buffers[i].reset();
                 continue;
             }
+            const bool pending_removal =
+                replica->status() == ReplicaStatus::REMOVED;
             (void)replica->replace_memory_buffer(std::move(plan.buffers[i]));
+            if (pending_removal) {
+                // The replacement buffer carries the mounted allocator and
+                // keeps the region reserved until the durable REMOVE runs.
+                continue;
+            }
             accessor.Get().GrantReadLease(
                 std::chrono::milliseconds(default_kv_lease_ttl_));
         }
